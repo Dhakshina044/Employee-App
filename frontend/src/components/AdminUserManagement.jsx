@@ -4,12 +4,12 @@ const EMPTY_FORM = {
   name: '',
   email: '',
   password: '',
-  role: '',
+  role: 'employee',
   phone: '',
   department: '',
   designation: '',
   joining_date: '',
-  status: '',
+  status: 'active',
   basic_salary: 0,
   pf_deduction: 0,
   tax_deduction: 0
@@ -46,7 +46,13 @@ export default function AdminUserManagement({
 
   const openEditModal = (targetUser) => {
     setEditingUser(targetUser);
-    setForm({ ...EMPTY_FORM, ...targetUser, password: '' });
+    setForm({
+      ...EMPTY_FORM,
+      ...targetUser,
+      role: targetUser.role || 'employee',
+      status: targetUser.status || 'active',
+      password: ''
+    });
     setModalError('');
     setModalOpen(true);
   };
@@ -75,7 +81,14 @@ export default function AdminUserManagement({
       ? `http://localhost:5000/api/admin/users/${editingUser.id}`
       : 'http://localhost:5000/api/admin/users';
 
-    const payload = { ...form };
+    const payload = {
+      ...form,
+      role: form.role || 'employee',
+      status: form.status || 'active',
+      basic_salary: Number(form.basic_salary || 0),
+      pf_deduction: Number(form.pf_deduction || 0),
+      tax_deduction: Number(form.tax_deduction || 0)
+    };
     if (isEdit && !payload.password) {
       delete payload.password;
     }
@@ -86,7 +99,15 @@ export default function AdminUserManagement({
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(payload)
       });
-      const data = await res.json();
+
+      const rawText = await res.text();
+      let data = {};
+      try {
+        data = rawText ? JSON.parse(rawText) : {};
+      } catch {
+        data = {};
+      }
+
       if (!res.ok) {
         setModalError(data.message || 'Save failed');
         return;

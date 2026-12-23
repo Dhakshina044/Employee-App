@@ -13,6 +13,7 @@ export default function Admin({ user, onLogout }) {
   const [search, setSearch] = useState('');
   const [roleFilter, setRoleFilter] = useState('all');
   const [statusFilter, setStatusFilter] = useState('all');
+  const [statusError, setStatusError] = useState('');
 
   const fetchUsers = useCallback(
     async (pageOverride) => {
@@ -40,13 +41,23 @@ export default function Admin({ user, onLogout }) {
   }, [fetchUsers]);
 
   const handleToggleStatus = async (targetUser) => {
+    setStatusError('');
     const nextStatus = targetUser.status === 'active' ? 'inactive' : 'active';
-    await fetch(`http://localhost:5000/api/admin/users/${targetUser.id}/status`, {
-      method: 'PATCH',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ status: nextStatus })
-    });
-    fetchUsers();
+    try {
+      const res = await fetch(`http://localhost:5000/api/admin/users/${targetUser.id}/status`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ status: nextStatus })
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        setStatusError(data.message || 'Status update failed.');
+        return;
+      }
+      fetchUsers();
+    } catch {
+      setStatusError('Server error while updating status.');
+    }
   };
 
   const stats = [
@@ -123,6 +134,8 @@ export default function Admin({ user, onLogout }) {
               </div>
             ))}
           </section>
+
+          {statusError && <div className="admin-modal-error">{statusError}</div>}
 
           {activeTab === 'dashboard' && <AdminDashboard user={user} />}
 

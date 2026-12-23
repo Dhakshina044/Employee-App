@@ -13,9 +13,11 @@ export default function HREmployees({
   const [editingEmp, setEditingEmp] = useState(null);
   const [form, setForm] = useState({});
   const [saving, setSaving] = useState(false);
+  const [errorMsg, setErrorMsg] = useState('');
   const [viewEmp, setViewEmp] = useState(null);
 
   const openEdit = (emp) => {
+    setErrorMsg('');
     setEditingEmp(emp);
     setForm({
       name: emp.name || '',
@@ -36,16 +38,22 @@ export default function HREmployees({
     e.preventDefault();
     if (!editingEmp) return;
     setSaving(true);
+    setErrorMsg('');
     try {
       const res = await fetch(`http://localhost:5000/api/admin/users/${editingEmp.id}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(form)
       });
-      if (res.ok) {
-        setEditingEmp(null);
-        onRefresh();
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        setErrorMsg(data.message || 'Failed to update employee.');
+        return;
       }
+      setEditingEmp(null);
+      onRefresh();
+    } catch {
+      setErrorMsg('Server error while updating employee.');
     } finally {
       setSaving(false);
     }
@@ -191,6 +199,7 @@ export default function HREmployees({
                 x
               </button>
             </div>
+            {errorMsg && <div className="hr-feedback">{errorMsg}</div>}
             <form onSubmit={handleSave}>
               <div className="hr-modal-grid">
                 <div className="field-group">

@@ -10,6 +10,7 @@ const currentMonth = new Date().toISOString().slice(0, 7);
 export default function HR({ user, onLogout }) {
   const [activeTab, setActiveTab] = useState('dashboard');
   const [users, setUsers] = useState([]);
+  const [allEmployees, setAllEmployees] = useState([]);
   const [pagination, setPagination] = useState({ page: 1, limit: 6, total: 0, totalPages: 1 });
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
@@ -38,6 +39,14 @@ export default function HR({ user, onLogout }) {
     [search, statusFilter, pagination.page, pagination.limit]
   );
 
+  const fetchAllEmployees = useCallback(async () => {
+    const params = new URLSearchParams({ role: 'all', status: 'all', page: '1', limit: '200' });
+    const res = await fetch(`http://localhost:5000/api/admin/users?${params.toString()}`);
+    if (!res.ok) return;
+    const data = await res.json();
+    setAllEmployees(data.users || []);
+  }, []);
+
   const fetchAttendance = useCallback(async (targetMonth) => {
     const res = await fetch(
       `http://localhost:5000/api/hr/attendance?month=${encodeURIComponent(targetMonth)}`
@@ -51,6 +60,10 @@ export default function HR({ user, onLogout }) {
   useEffect(() => {
     fetchEmployees();
   }, [fetchEmployees]);
+
+  useEffect(() => {
+    fetchAllEmployees();
+  }, [fetchAllEmployees]);
 
   useEffect(() => {
     fetchAttendance(month);
@@ -142,7 +155,10 @@ export default function HR({ user, onLogout }) {
                 setPagination((p) => ({ ...p, page: 1 }));
               }}
               onPageChange={(nextPage) => setPagination((p) => ({ ...p, page: nextPage }))}
-              onRefresh={() => fetchEmployees()}
+              onRefresh={() => {
+                fetchEmployees();
+                fetchAllEmployees();
+              }}
             />
           )}
 
@@ -152,7 +168,7 @@ export default function HR({ user, onLogout }) {
               onMonthChange={setMonth}
               summary={attendanceSummary}
               records={attendanceRecords}
-              employees={attendanceSummary}
+              employees={allEmployees.length ? allEmployees : attendanceSummary}
               onSaved={() => fetchAttendance(month)}
             />
           )}

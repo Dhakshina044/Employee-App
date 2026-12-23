@@ -5,11 +5,10 @@ const bcrypt = require('bcryptjs');
 
 const db = new Database(path.join(__dirname, 'hrm.db'));
 
-// Mail ID-ah SHA-256 hash format-ku maathura helper
 function hashEmail(email) {
   return crypto
     .createHash('sha256')
-    .update(email.trim().toLowerCase())
+    .update(String(email || '').trim().toLowerCase())
     .digest('hex');
 }
 
@@ -67,10 +66,8 @@ db.exec(`
     UNIQUE(user_id, month),
     FOREIGN KEY (user_id) REFERENCES users(id)
   );
-
 `);
 
-// Default Admin seed (email_hash + bcrypt password_hash)
 const defaultAdminEmail = 'Dhakshina@gmail.com';
 const defaultAdminEmailHash = hashEmail(defaultAdminEmail);
 const adminExists = db
@@ -79,7 +76,6 @@ const adminExists = db
 
 if (!adminExists) {
   const passwordHash = bcrypt.hashSync('dhakshina@22', 10);
-
   const result = db
     .prepare(`
       INSERT INTO users (name, email, email_hash, password_hash, role, phone, department, designation, joining_date, status)

@@ -18,9 +18,11 @@ export default function EmployeeDashboard({ profile, userId, onAttendanceChanged
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ user_id: userId })
       });
-      const data = await res.json();
-      setMsg(data.message || 'Updated.');
+      const data = await res.json().catch(() => ({}));
+      setMsg(data.message || (res.ok ? 'Updated.' : 'Request failed.'));
       if (res.ok) onAttendanceChanged();
+    } catch {
+      setMsg('Server error while updating attendance.');
     } finally {
       setLoading(false);
     }

@@ -47,13 +47,14 @@ export default function AdminSalarySetup({ users, onRefresh }) {
         })
       });
 
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
-        setFeedback('Salary update failed.');
+        setFeedback(data.message || 'Salary update failed.');
         return;
       }
 
       setEditingId(null);
-      setFeedback(`Salary updated for ${user.name}.`);
+      setFeedback(data.message || `Salary updated for ${user.name}.`);
       onRefresh();
     } catch {
       setFeedback('Server error while updating salary.');

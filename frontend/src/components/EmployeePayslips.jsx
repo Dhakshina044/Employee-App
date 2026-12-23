@@ -3,14 +3,23 @@ import { useCallback, useEffect, useState } from 'react';
 export default function EmployeePayslips({ userId }) {
   const [month, setMonth] = useState('');
   const [payslips, setPayslips] = useState([]);
+  const [error, setError] = useState('');
   const [selected, setSelected] = useState(null);
 
   const loadPayslips = useCallback(async () => {
-    const query = month ? `?month=${encodeURIComponent(month)}` : '';
-    const res = await fetch(`http://localhost:5000/api/employee/payslips/${userId}${query}`);
-    if (!res.ok) return;
-    const data = await res.json();
-    setPayslips(data.payslips || []);
+    setError('');
+    try {
+      const query = month ? `?month=${encodeURIComponent(month)}` : '';
+      const res = await fetch(`http://localhost:5000/api/employee/payslips/${userId}${query}`);
+      if (!res.ok) {
+        setError('Unable to load payslips.');
+        return;
+      }
+      const data = await res.json();
+      setPayslips(data.payslips || []);
+    } catch {
+      setError('Server error while loading payslips.');
+    }
   }, [userId, month]);
 
   useEffect(() => {
@@ -44,6 +53,8 @@ export default function EmployeePayslips({ userId }) {
             )}
           </div>
         </div>
+
+        {error && <div className="emp-feedback">{error}</div>}
 
         <div className="emp-table-wrap">
           <table className="emp-table">

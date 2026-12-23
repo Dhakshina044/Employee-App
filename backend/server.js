@@ -4,13 +4,58 @@ const bcrypt = require('bcryptjs');
 const db = require('./db');
 
 const app = express();
-const PORT = 5000;
+const PORT = process.env.PORT || 5000;
 
 app.use(cors());
 app.use(express.json());
 
+function getLocalDateParts(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('en-CA', {
+    timeZone: 'Asia/Kolkata',
+    year: 'numeric',
+    month: '2-digit',
+    day: '2-digit',
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false
+  }).formatToParts(date);
+
+  const map = Object.fromEntries(parts.map((p) => [p.type, p.value]));
+  return {
+    workDate: `${map.year}-${map.month}-${map.day}`,
+    month: `${map.year}-${map.month}`,
+    time: `${map.hour}:${map.minute}`
+  };
+}
+
+function getPayrollHistory(month = '') {
+  const sql = month
+    ? `
+      SELECT p.*, u.name, u.email, u.department, u.designation
+      FROM payroll_runs p
+      JOIN users u ON u.id = p.user_id
+      WHERE p.month = ?
+      ORDER BY p.month DESC, u.name ASC
+    `
+    : `
+      SELECT p.*, u.name, u.email, u.department, u.designation
+      FROM payroll_runs p
+      JOIN users u ON u.id = p.user_id
+      ORDER BY p.month DESC, u.name ASC
+    `;
+  return month ? db.prepare(sql).all(month) : db.prepare(sql).all();
+}
+
 function runMonthlyPayroll(month) {
-  const employees = db
+  const targetMonth = String(month || '').trim();
+  if (!/^\d{4}-\d{2}$/.test(targetMonth)) {
+    throw new Error('Valid month (YYYY-MM) is required.');
+  }
+
+  const [year, mon] = targetMonth.split('-').map(Number);
+  const daysInMonth = new Date(year, mon, 0).getDate();
+
+  const activeUsers = db
     .prepare(`
       SELECT
         u.id,
@@ -23,163 +68,130 @@ function runMonthlyPayroll(month) {
     `)
     .all();
 
-  const runTx = db.transaction(() => {
-    const upsertPayroll = db.prepare(`
-      INSERT INTO payroll_runs (
-        user_id, month, basic_salary, pf_deduction, tax_deduction,
-        absent_days, half_days, unpaid_absence_deduction, net_salary, generated_at
-      )
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(user_id, month) DO UPDATE SET
-        basic_salary = excluded.basic_salary,
-        pf_deduction = excluded.pf_deduction,
-        tax_deduction = excluded.tax_deduction,
-        absent_days = excluded.absent_days,
-        half_days = excluded.half_days,
-        unpaid_absence_deduction = excluded.unpaid_absence_deduction,
-        net_salary = excluded.net_salary,
-        generated_at = CURRENT_TIMESTAMP
-    `);
+  const attendanceStmt = db.prepare(`
+    SELECT
+      SUM(CASE WHEN status = 'absent' THEN 1 ELSE 0 END) AS absent_days,
+      SUM(CASE WHEN status = 'half_day' THEN 1 ELSE 0 END) AS half_days
+    FROM attendance
+    WHERE user_id = ? AND work_date LIKE ?
+  `);
 
-    const getAttendance = db.prepare(`
-      SELECT
-        SUM(CASE WHEN status = 'absent' THEN 1 ELSE 0 END) AS absent_days,
-        SUM(CASE WHEN status = 'half_day' THEN 1 ELSE 0 END) AS half_days
-      FROM attendance
-      WHERE user_id = ? AND substr(work_date, 1, 7) = ?
-    `);
+  const upsertStmt = db.prepare(`
+    INSERT INTO payroll_runs (
+      user_id, month, basic_salary, pf_deduction, tax_deduction,
+      absent_days, half_days, unpaid_absence_deduction, net_salary
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(user_id, month) DO UPDATE SET
+      basic_salary = excluded.basic_salary,
+      pf_deduction = excluded.pf_deduction,
+      tax_deduction = excluded.tax_deduction,
+      absent_days = excluded.absent_days,
+      half_days = excluded.half_days,
+      unpaid_absence_deduction = excluded.unpaid_absence_deduction,
+      net_salary = excluded.net_salary,
+      generated_at = CURRENT_TIMESTAMP
+  `);
 
-    for (const emp of employees) {
-      const att = getAttendance.get(emp.id, month) || {};
+  const tx = db.transaction(() => {
+    for (const u of activeUsers) {
+      const att = attendanceStmt.get(u.id, `${targetMonth}%`) || {};
       const absentDays = Number(att.absent_days || 0);
       const halfDays = Number(att.half_days || 0);
-      const unpaidUnits = absentDays + halfDays * 0.5;
-      const perDayPay = Number(emp.basic_salary || 0) / 30;
-      const unpaidDeduction = Math.round(perDayPay * unpaidUnits * 100) / 100;
-      const totalDeductions = Number(emp.pf_deduction || 0) + Number(emp.tax_deduction || 0);
-      const netSalary = Math.max(
-        0,
-        Math.round((Number(emp.basic_salary || 0) - totalDeductions - unpaidDeduction) * 100) / 100
-      );
+      const basic = Number(u.basic_salary || 0);
+      const pf = Number(u.pf_deduction || 0);
+      const tax = Number(u.tax_deduction || 0);
 
-      upsertPayroll.run(
-        emp.id,
-        month,
-        emp.basic_salary, 
-        emp.pf_deduction,
-        emp.tax_deduction,
+      const perDay = daysInMonth > 0 ? basic / daysInMonth : 0;
+      const unpaidAbsence = Number(((absentDays + halfDays * 0.5) * perDay).toFixed(2));
+      const netSalary = Number(Math.max(0, basic - pf - tax - unpaidAbsence).toFixed(2));
+
+      upsertStmt.run(
+        u.id,
+        targetMonth,
+        basic,
+        pf,
+        tax,
         absentDays,
         halfDays,
-        unpaidDeduction,
+        unpaidAbsence,
         netSalary
       );
     }
   });
 
-  runTx();
-  return employees.length;
+  tx();
+  return activeUsers.length;
 }
 
-function getPayrollHistory(month) {
-  const sql = month
-    ? `
-      SELECT p.*, u.name, u.email, u.role, u.department, u.designation
-      FROM payroll_runs p
-      JOIN users u ON u.id = p.user_id
-      WHERE p.month = ?
-      ORDER BY p.month DESC, u.name ASC
-    `
-    : `
-      SELECT p.*, u.name, u.email, u.role, u.department, u.designation
-      FROM payroll_runs p
-      JOIN users u ON u.id = p.user_id
-      ORDER BY p.month DESC, u.name ASC
-    `;
-
-  return month ? db.prepare(sql).all(month) : db.prepare(sql).all();
-}
-
-// Login: email_hash lookup + bcrypt password compare
+// ---------- AUTH ----------
 app.post('/api/auth/login', (req, res) => {
-  const email = (req.body.email || '').trim().toLowerCase();
-  const password = req.body.password || '';
-
+  const email = String(req.body.email || '').trim().toLowerCase();
+  const password = String(req.body.password || '');
   if (!email || !password) {
     return res.status(400).json({ message: 'Email and password are required.' });
   }
 
-  const emailHash = db.hashEmail(email);
-
   const user = db
-    .prepare(`
-      SELECT id, name, email, password_hash, role, phone, department, designation, joining_date, status
-      FROM users
-      WHERE email_hash = ?
-    `)
-    .get(emailHash);
+    .prepare('SELECT * FROM users WHERE email_hash = ?')
+    .get(db.hashEmail(email));
 
   if (!user || !bcrypt.compareSync(password, user.password_hash)) {
-    return res.status(401).json({ message: 'Invalid email or password.' });
+    return res.status(401).json({ message: 'Invalid credentials.' });
   }
-
   if (user.status !== 'active') {
-    return res.status(403).json({ message: 'Account is inactive. Contact Admin.' });
+    return res.status(403).json({ message: 'Account is inactive.' });
   }
 
-  const { password_hash, ...safeUser } = user;
+  const { password_hash, email_hash, ...safeUser } = user;
   return res.json({ user: safeUser });
 });
 
-// Admin: search, filter, pagination oda users list
+// ---------- ADMIN USERS ----------
 app.get('/api/admin/users', (req, res) => {
-  const search = (req.query.search || '').trim().toLowerCase();
-  const role = (req.query.role || '').trim().toLowerCase();
-  const status = (req.query.status || '').trim().toLowerCase();
-  const page = Math.max(1, parseInt(req.query.page || '1', 10));
-  const limit = Math.max(1, parseInt(req.query.limit || '6', 10));
+  const search = String(req.query.search || '').trim();
+  const role = String(req.query.role || 'all').trim().toLowerCase();
+  const status = String(req.query.status || 'all').trim().toLowerCase();
+  const page = Math.max(1, Number(req.query.page || 1));
+  const limit = Math.max(1, Number(req.query.limit || 6));
   const offset = (page - 1) * limit;
 
-  const conditions = [];
+  const where = [];
   const params = [];
 
   if (search) {
-    conditions.push(`(
-      LOWER(u.name) LIKE ? OR
-      LOWER(u.email) LIKE ? OR
-      LOWER(u.department) LIKE ? OR
-      LOWER(u.designation) LIKE ?
-    )`);
-    const q = `%${search}%`;
-    params.push(q, q, q, q);
+    where.push('(u.name LIKE ? OR u.email LIKE ? OR u.department LIKE ? OR u.designation LIKE ?)');
+    const like = `%${search}%`;
+    params.push(like, like, like, like);
   }
-
   if (role && role !== 'all') {
-    conditions.push('u.role = ?');
+    where.push('u.role = ?');
     params.push(role);
   }
-
   if (status && status !== 'all') {
-    conditions.push('u.status = ?');
+    where.push('u.status = ?');
     params.push(status);
   }
 
-  const whereClause = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+  const whereSql = where.length ? `WHERE ${where.join(' AND ')}` : '';
 
   const totalRow = db
-    .prepare(`SELECT COUNT(*) AS count FROM users u ${whereClause}`)
+    .prepare(`SELECT COUNT(*) AS total FROM users u ${whereSql}`)
     .get(...params);
+  const total = Number(totalRow?.total || 0);
+  const totalPages = Math.max(1, Math.ceil(total / limit));
 
   const users = db
     .prepare(`
       SELECT
         u.id, u.name, u.email, u.role, u.phone, u.department,
-        u.designation, u.joining_date, u.status,
+        u.designation, u.joining_date, u.status, u.created_at,
         COALESCE(s.basic_salary, 0) AS basic_salary,
         COALESCE(s.pf_deduction, 0) AS pf_deduction,
         COALESCE(s.tax_deduction, 0) AS tax_deduction
       FROM users u
       LEFT JOIN salary_structures s ON s.user_id = u.id
-      ${whereClause}
+      ${whereSql}
       ORDER BY u.id DESC
       LIMIT ? OFFSET ?
     `)
@@ -197,194 +209,181 @@ app.get('/api/admin/users', (req, res) => {
     `)
     .get();
 
-  res.json({
+  return res.json({
     users,
-    pagination: {
-      page,
-      limit,
-      total: totalRow.count,
-      totalPages: Math.max(1, Math.ceil(totalRow.count / limit))
-    },
-    summary
+    summary,
+    pagination: { page, limit, total, totalPages }
   });
 });
 
-// Admin: pudhu user create panni email_hash + bcrypt password_hash save panra API
 app.post('/api/admin/users', (req, res) => {
-  const {
-    name,
-    email,
-    password = 'User@123',
-    role,
-    phone = '',
-    department = '',
-    designation = '',
-    joining_date = '',
-    status = 'active',
-    basic_salary = 0,
-    pf_deduction = 0,
-    tax_deduction = 0
-  } = req.body;
-
-  if (!name || !email || !role) {
-    return res.status(400).json({ message: 'Name, email, and role are required.' });
-  }
-
   try {
-    const cleanEmail = email.trim().toLowerCase();
-    const emailHash = db.hashEmail(cleanEmail);
+    const name = String(req.body.name || '').trim();
+    const email = String(req.body.email || '').trim().toLowerCase();
+    const password = String(req.body.password || '');
+    const role = String(req.body.role || 'employee').trim().toLowerCase();
+    const status = String(req.body.status || 'active').trim().toLowerCase();
+    const phone = String(req.body.phone || '').trim();
+    const department = String(req.body.department || '').trim();
+    const designation = String(req.body.designation || '').trim();
+    const joiningDate = String(req.body.joining_date || '').trim();
+    const basicSalary = Number(req.body.basic_salary || 0);
+    const pfDeduction = Number(req.body.pf_deduction || 0);
+    const taxDeduction = Number(req.body.tax_deduction || 0);
+
+    if (!name || !email || !password) {
+      return res.status(400).json({ message: 'Name, email, and password are required.' });
+    }
+    if (!['admin', 'hr', 'employee'].includes(role)) {
+      return res.status(400).json({ message: 'Invalid role selected.' });
+    }
+    if (!['active', 'inactive'].includes(status)) {
+      return res.status(400).json({ message: 'Invalid status selected.' });
+    }
+
+    const emailHash = db.hashEmail(email);
+    const exists = db.prepare('SELECT id FROM users WHERE email_hash = ?').get(emailHash);
+    if (exists) {
+      return res.status(409).json({ message: 'A user with this email already exists.' });
+    }
+
     const passwordHash = bcrypt.hashSync(password, 10);
 
-    const info = db
-      .prepare(`
-        INSERT INTO users (name, email, email_hash, password_hash, role, phone, department, designation, joining_date, status)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `)
-      .run(
-        name.trim(),
-        cleanEmail,
-        emailHash,
-        passwordHash,
-        role,
-        phone.trim(),
-        department.trim(),
-        designation.trim(),
-        joining_date,
-        status
-      );
+    const createTx = db.transaction(() => {
+      const result = db
+        .prepare(`
+          INSERT INTO users (name, email, email_hash, password_hash, role, phone, department, designation, joining_date, status)
+          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `)
+        .run(
+          name,
+          email,
+          emailHash,
+          passwordHash,
+          role,
+          phone,
+          department,
+          designation,
+          joiningDate,
+          status
+        );
 
-    db.prepare(`
-      INSERT INTO salary_structures (user_id, basic_salary, pf_deduction, tax_deduction)
-      VALUES (?, ?, ?, ?)
-    `).run(
-      info.lastInsertRowid,
-      Number(basic_salary) || 0,
-      Number(pf_deduction) || 0,
-      Number(tax_deduction) || 0
-    );
+      db.prepare(`
+        INSERT INTO salary_structures (user_id, basic_salary, pf_deduction, tax_deduction)
+        VALUES (?, ?, ?, ?)
+      `).run(result.lastInsertRowid, basicSalary, pfDeduction, taxDeduction);
 
-    return res.status(201).json({ id: info.lastInsertRowid, message: 'User created.' });
+      return result.lastInsertRowid;
+    });
+
+    const newUserId = createTx();
+    return res.status(201).json({ message: 'User created successfully.', id: newUserId });
   } catch (err) {
-    if (err.message.includes('UNIQUE')) {
-      return res.status(409).json({ message: 'Email already exists.' });
-    }
-    return res.status(500).json({ message: 'Failed to create user.' });
+    console.error('Create user error:', err);
+    return res.status(500).json({ message: 'Server error while creating user.' });
   }
 });
 
-// Admin: user details, email_hash, optional password and salary edit
 app.put('/api/admin/users/:id', (req, res) => {
-  const userId = Number(req.params.id);
-  const {
-    name,
-    email,
-    password,
-    role,
-    phone = '',
-    department = '',
-    designation = '',
-    joining_date = '',
-    status = 'active',
-    basic_salary = 0,
-    pf_deduction = 0,
-    tax_deduction = 0
-  } = req.body;
-
-  const existing = db.prepare('SELECT id FROM users WHERE id = ?').get(userId);
-  if (!existing) {
-    return res.status(404).json({ message: 'User not found.' });
-  }
-
   try {
-    const cleanEmail = email.trim().toLowerCase();
-    const emailHash = db.hashEmail(cleanEmail);
+    const userId = Number(req.params.id);
+    if (!Number.isInteger(userId) || userId <= 0) {
+      return res.status(400).json({ message: 'Invalid user ID.' });
+    }
 
-    if (password && password.trim()) {
-      const passwordHash = bcrypt.hashSync(password, 10);
+    const existing = db.prepare('SELECT * FROM users WHERE id = ?').get(userId);
+    if (!existing) {
+      return res.status(404).json({ message: 'User not found.' });
+    }
+
+    const name = String(req.body.name ?? existing.name).trim();
+    const email = String(req.body.email ?? existing.email).trim().toLowerCase();
+    const role = String(req.body.role ?? existing.role).trim().toLowerCase();
+    const status = String(req.body.status ?? existing.status).trim().toLowerCase();
+    const phone = String(req.body.phone ?? existing.phone).trim();
+    const department = String(req.body.department ?? existing.department).trim();
+    const designation = String(req.body.designation ?? existing.designation).trim();
+    const joiningDate = String(req.body.joining_date ?? existing.joining_date).trim();
+    const basicSalary = Number(req.body.basic_salary ?? 0);
+    const pfDeduction = Number(req.body.pf_deduction ?? 0);
+    const taxDeduction = Number(req.body.tax_deduction ?? 0);
+
+    if (!['admin', 'hr', 'employee'].includes(role)) {
+      return res.status(400).json({ message: 'Invalid role selected.' });
+    }
+    if (!['active', 'inactive'].includes(status)) {
+      return res.status(400).json({ message: 'Invalid status selected.' });
+    }
+
+    const emailHash = db.hashEmail(email);
+    const duplicate = db
+      .prepare('SELECT id FROM users WHERE email_hash = ? AND id != ?')
+      .get(emailHash, userId);
+    if (duplicate) {
+      return res.status(409).json({ message: 'Email already in use by another user.' });
+    }
+
+    const passwordHash = req.body.password
+      ? bcrypt.hashSync(String(req.body.password), 10)
+      : existing.password_hash;
+
+    const updateTx = db.transaction(() => {
       db.prepare(`
         UPDATE users
-        SET name = ?, email = ?, email_hash = ?, password_hash = ?, role = ?, phone = ?, department = ?, designation = ?, joining_date = ?, status = ?
+        SET name = ?, email = ?, email_hash = ?, password_hash = ?,
+            role = ?, phone = ?, department = ?, designation = ?,
+            joining_date = ?, status = ?
         WHERE id = ?
       `).run(
-        name.trim(),
-        cleanEmail,
+        name,
+        email,
         emailHash,
         passwordHash,
         role,
-        phone.trim(),
-        department.trim(),
-        designation.trim(),
-        joining_date,
+        phone,
+        department,
+        designation,
+        joiningDate,
         status,
         userId
       );
-    } else {
+
       db.prepare(`
-        UPDATE users
-        SET name = ?, email = ?, email_hash = ?, role = ?, phone = ?, department = ?, designation = ?, joining_date = ?, status = ?
-        WHERE id = ?
-      `).run(
-        name.trim(),
-        cleanEmail,
-        emailHash,
-        role,
-        phone.trim(),
-        department.trim(),
-        designation.trim(),
-        joining_date,
-        status,
-        userId
-      );
-    }
+        INSERT INTO salary_structures (user_id, basic_salary, pf_deduction, tax_deduction)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(user_id) DO UPDATE SET
+          basic_salary = excluded.basic_salary,
+          pf_deduction = excluded.pf_deduction,
+          tax_deduction = excluded.tax_deduction,
+          updated_at = CURRENT_TIMESTAMP
+      `).run(userId, basicSalary, pfDeduction, taxDeduction);
+    });
 
-    db.prepare(`
-      INSERT INTO salary_structures (user_id, basic_salary, pf_deduction, tax_deduction, updated_at)
-      VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)
-      ON CONFLICT(user_id) DO UPDATE SET
-        basic_salary = excluded.basic_salary,
-        pf_deduction = excluded.pf_deduction,
-        tax_deduction = excluded.tax_deduction,
-        updated_at = CURRENT_TIMESTAMP
-    `).run(
-      userId,
-      Number(basic_salary) || 0,
-      Number(pf_deduction) || 0,
-      Number(tax_deduction) || 0
-    );
-
-    return res.json({ message: 'User updated.' });
+    updateTx();
+    return res.json({ message: 'User updated successfully.' });
   } catch (err) {
-    if (err.message.includes('UNIQUE')) {
-      return res.status(409).json({ message: 'Email already exists.' });
-    }
-    return res.status(500).json({ message: 'Failed to update user.' });
+    console.error('Update user error:', err);
+    return res.status(500).json({ message: 'Server error while updating user.' });
   }
 });
 
-// Admin: user activate / deactivate
 app.patch('/api/admin/users/:id/status', (req, res) => {
   const userId = Number(req.params.id);
-  const { status } = req.body;
-
+  const status = String(req.body.status || '').trim().toLowerCase();
   if (!['active', 'inactive'].includes(status)) {
     return res.status(400).json({ message: 'Invalid status.' });
   }
 
-  const info = db
-    .prepare('UPDATE users SET status = ? WHERE id = ?')
-    .run(status, userId);
-
+  const info = db.prepare('UPDATE users SET status = ? WHERE id = ?').run(status, userId);
   if (info.changes === 0) {
     return res.status(404).json({ message: 'User not found.' });
   }
-
-  return res.json({ message: `User marked as ${status}.` });
+  return res.json({ message: 'Status updated.' });
 });
 
-// Admin: user details + salary + attendance summary total view btn:
 app.get('/api/admin/users/:id/details', (req, res) => {
   const userId = Number(req.params.id);
-  const month = (req.query.month || new Date().toISOString().slice(0, 7)).trim();
+  const month = String(req.query.month || getLocalDateParts().month).trim();
 
   const user = db
     .prepare(`
@@ -407,93 +406,65 @@ app.get('/api/admin/users/:id/details', (req, res) => {
   const attendanceSummary = db
     .prepare(`
       SELECT
-        SUM(CASE WHEN status = 'present' THEN 1 ELSE 0 END) AS present_days,
-        SUM(CASE WHEN status = 'absent' THEN 1 ELSE 0 END) AS absent_days,
-        SUM(CASE WHEN status = 'half_day' THEN 1 ELSE 0 END) AS half_days,
-        SUM(CASE WHEN status = 'late' THEN 1 ELSE 0 END) AS late_days
+        COALESCE(SUM(CASE WHEN status = 'present' THEN 1 ELSE 0 END), 0) AS present_days,
+        COALESCE(SUM(CASE WHEN status = 'absent' THEN 1 ELSE 0 END), 0) AS absent_days,
+        COALESCE(SUM(CASE WHEN status = 'half_day' THEN 1 ELSE 0 END), 0) AS half_days,
+        COALESCE(SUM(CASE WHEN status = 'late' THEN 1 ELSE 0 END), 0) AS late_days
       FROM attendance
-      WHERE user_id = ? AND substr(work_date, 1, 7) = ?
+      WHERE user_id = ? AND work_date LIKE ?
     `)
-    .get(userId, month);
+    .get(userId, `${month}%`);
 
-  return res.json({ user, month, attendanceSummary });
+  return res.json({ user, attendanceSummary });
 });
 
-// Admin: monthly payroll run (net = basic - pf - tax - unpaid_absence) pyroll btn:
-app.post('/api/admin/payroll/run', (req, res) => {
-  const month = (req.body.month || '').trim();
-  if (!/^\d{4}-\d{2}$/.test(month)) {
-    return res.status(400).json({ message: 'Valid month (YYYY-MM) is required.' });
-  }
-
-  const count = runMonthlyPayroll(month);
-  return res.json({ message: `Payroll generated for ${month}.`, count });
-});
-
-// Admin: payroll history / payslips list each month data btn:
-app.get('/api/admin/payroll', (req, res) => {
-  const month = (req.query.month || '').trim();
-  return res.json({ payroll: getPayrollHistory(month) });
-});
-
-// HR: monthly attendance records + per-employee monthly summary month btn:
+// ---------- HR ATTENDANCE ----------
 app.get('/api/hr/attendance', (req, res) => {
-  const month = (req.query.month || new Date().toISOString().slice(0, 7)).trim();
-  if (!/^\d{4}-\d{2}$/.test(month)) {
-    return res.status(400).json({ message: 'Valid month (YYYY-MM) is required.' });
-  }
+  const month = String(req.query.month || getLocalDateParts().month).trim();
 
   const summary = db
     .prepare(`
       SELECT
-        u.id, u.name, u.email, u.role, u.department, u.designation, u.status,
+        u.id, u.name, u.role, u.department,
         COALESCE(SUM(CASE WHEN a.status = 'present' THEN 1 ELSE 0 END), 0) AS present_days,
         COALESCE(SUM(CASE WHEN a.status = 'absent' THEN 1 ELSE 0 END), 0) AS absent_days,
         COALESCE(SUM(CASE WHEN a.status = 'half_day' THEN 1 ELSE 0 END), 0) AS half_days,
         COALESCE(SUM(CASE WHEN a.status = 'late' THEN 1 ELSE 0 END), 0) AS late_days
       FROM users u
-      LEFT JOIN attendance a
-        ON a.user_id = u.id AND substr(a.work_date, 1, 7) = ?
-      WHERE u.role IN ('employee', 'hr')
+      LEFT JOIN attendance a ON a.user_id = u.id AND a.work_date LIKE ?
       GROUP BY u.id
       ORDER BY u.name ASC
     `)
-    .all(month);
+    .all(`${month}%`);
 
   const records = db
     .prepare(`
-      SELECT
-        a.id, a.user_id, a.work_date, a.status, a.check_in, a.check_out, a.note,
-        u.name, u.department
+      SELECT a.*, u.name, u.department
       FROM attendance a
       JOIN users u ON u.id = a.user_id
-      WHERE substr(a.work_date, 1, 7) = ?
+      WHERE a.work_date LIKE ?
       ORDER BY a.work_date DESC, u.name ASC
     `)
-    .all(month);
+    .all(`${month}%`);
 
-  return res.json({ month, summary, records });
+  return res.json({ summary, records });
 });
 
-// HR: mark or correct daily attendance
 app.put('/api/hr/attendance', (req, res) => {
   const userId = Number(req.body.user_id);
-  const workDate = (req.body.work_date || '').trim();
-  const status = (req.body.status || '').trim();
-  const checkIn = (req.body.check_in || '').trim();
-  const checkOut = (req.body.check_out || '').trim();
-  const note = (req.body.note || '').trim();
+  const workDate = String(req.body.work_date || '').trim();
+  const status = String(req.body.status || '').trim().toLowerCase();
+  const checkIn = req.body.check_in || null;
+  const checkOut = req.body.check_out || null;
+  const note = String(req.body.note || '').trim();
 
-  const allowedStatuses = ['present', 'absent', 'half_day', 'late'];
-  if (!userId || !/^\d{4}-\d{2}-\d{2}$/.test(workDate) || !allowedStatuses.includes(status)) {
-    return res.status(400).json({
-      message: 'Valid user_id, work_date (YYYY-MM-DD), and status are required.'
-    });
+  if (!userId || !workDate || !['present', 'absent', 'half_day', 'late'].includes(status)) {
+    return res.status(400).json({ message: 'Valid employee, date, and status are required.' });
   }
 
-  const user = db.prepare('SELECT id FROM users WHERE id = ?').get(userId);
-  if (!user) {
-    return res.status(404).json({ message: 'User not found.' });
+  const userExists = db.prepare('SELECT id FROM users WHERE id = ?').get(userId);
+  if (!userExists) {
+    return res.status(404).json({ message: 'Employee not found.' });
   }
 
   db.prepare(`
@@ -504,31 +475,47 @@ app.put('/api/hr/attendance', (req, res) => {
       check_in = excluded.check_in,
       check_out = excluded.check_out,
       note = excluded.note
-  `).run(userId, workDate, status, checkIn || null, checkOut || null, note);
+  `).run(userId, workDate, status, checkIn, checkOut, note);
 
   return res.json({ message: 'Attendance saved.' });
 });
 
-// HR: monthly payroll run
-app.post('/api/hr/payroll/run', (req, res) => {
-  const month = (req.body.month || '').trim();
-  if (!/^\d{4}-\d{2}$/.test(month)) {
-    return res.status(400).json({ message: 'Valid month (YYYY-MM) is required.' });
-  }
-
-  const count = runMonthlyPayroll(month);
-  return res.json({ message: `Payroll generated for ${month}.`, count });
-});
-
-// HR: payroll history / payslips list
+// ---------- PAYROLL ----------
 app.get('/api/hr/payroll', (req, res) => {
-  const month = (req.query.month || '').trim();
+  const month = String(req.query.month || '').trim();
   return res.json({ payroll: getPayrollHistory(month) });
 });
 
-// Employee: show  own profile + salary structure 
+app.post('/api/hr/payroll/run', (req, res) => {
+  try {
+    const count = runMonthlyPayroll(req.body.month || getLocalDateParts().month);
+    return res.json({ message: 'Payroll processed successfully.', count });
+  } catch (err) {
+    return res.status(400).json({ message: err.message });
+  }
+});
+
+app.get('/api/admin/payroll', (req, res) => {
+  const month = String(req.query.month || '').trim();
+  return res.json({ payroll: getPayrollHistory(month) });
+});
+
+app.post('/api/admin/payroll/run', (req, res) => {
+  try {
+    const count = runMonthlyPayroll(req.body.month || getLocalDateParts().month);
+    return res.json({ message: 'Payroll processed successfully.', count });
+  } catch (err) {
+    return res.status(400).json({ message: err.message });
+  }
+});
+
+// ---------- EMPLOYEE ----------
 app.get('/api/employee/profile/:userId', (req, res) => {
   const userId = Number(req.params.userId);
+  if (!Number.isInteger(userId) || userId <= 0) {
+    return res.status(400).json({ message: 'Invalid user ID.' });
+  }
+
   const profile = db
     .prepare(`
       SELECT
@@ -549,14 +536,44 @@ app.get('/api/employee/profile/:userId', (req, res) => {
   return res.json({ profile });
 });
 
-// Employee: check-in for today (auto late if after 09:45)
+app.get('/api/employee/attendance/:userId', (req, res) => {
+  const userId = Number(req.params.userId);
+  const month = String(req.query.month || getLocalDateParts().month).trim();
+
+  const summary = db
+    .prepare(`
+      SELECT
+        COALESCE(SUM(CASE WHEN status = 'present' THEN 1 ELSE 0 END), 0) AS present_days,
+        COALESCE(SUM(CASE WHEN status = 'absent' THEN 1 ELSE 0 END), 0) AS absent_days,
+        COALESCE(SUM(CASE WHEN status = 'half_day' THEN 1 ELSE 0 END), 0) AS half_days,
+        COALESCE(SUM(CASE WHEN status = 'late' THEN 1 ELSE 0 END), 0) AS late_days
+      FROM attendance
+      WHERE user_id = ? AND work_date LIKE ?
+    `)
+    .get(userId, `${month}%`);
+
+  const records = db
+    .prepare(`
+      SELECT *
+      FROM attendance
+      WHERE user_id = ? AND work_date LIKE ?
+      ORDER BY work_date DESC
+    `)
+    .all(userId, `${month}%`);
+
+  return res.json({ summary, records });
+});
+
 app.post('/api/employee/attendance/check-in', (req, res) => {
   const userId = Number(req.body.user_id);
   if (!userId) return res.status(400).json({ message: 'user_id is required.' });
 
-  const now = new Date();
-  const workDate = now.toISOString().slice(0, 10);
-  const checkIn = now.toTimeString().slice(0, 5);
+  const userExists = db.prepare('SELECT id FROM users WHERE id = ?').get(userId);
+  if (!userExists) {
+    return res.status(404).json({ message: 'Employee not found.' });
+  }
+
+  const { workDate, time: checkIn } = getLocalDateParts();
   const status = checkIn > '09:45' ? 'late' : 'present';
 
   const existing = db
@@ -583,95 +600,56 @@ app.post('/api/employee/attendance/check-in', (req, res) => {
   });
 });
 
-// Employee: check-out for today (half_day if < 4 hours, else keep existing/present)
 app.post('/api/employee/attendance/check-out', (req, res) => {
   const userId = Number(req.body.user_id);
   if (!userId) return res.status(400).json({ message: 'user_id is required.' });
 
-  const now = new Date();
-  const workDate = now.toISOString().slice(0, 10);
-  const checkOut = now.toTimeString().slice(0, 5);
-
-  const row = db
-    .prepare('SELECT id, status, check_in, check_out FROM attendance WHERE user_id = ? AND work_date = ?')
+  const { workDate, time: checkOut } = getLocalDateParts();
+  const existing = db
+    .prepare('SELECT id, check_in FROM attendance WHERE user_id = ? AND work_date = ?')
     .get(userId, workDate);
 
-  if (!row || !row.check_in) {
-    return res.status(400).json({ message: 'Check in first before checking out.' });
+  if (!existing || !existing.check_in) {
+    return res.status(400).json({ message: 'Please check in first.' });
   }
-
-  const [inH, inM] = row.check_in.split(':').map(Number);
-  const [outH, outM] = checkOut.split(':').map(Number);
-  const workedHours = (outH * 60 + outM - (inH * 60 + inM)) / 60;
-  const nextStatus = workedHours < 4 ? 'half_day' : row.status;
 
   db.prepare(`
     UPDATE attendance
-    SET check_out = ?, status = ?
-    WHERE id = ?
-  `).run(checkOut, nextStatus, row.id);
+    SET check_out = ?
+    WHERE user_id = ? AND work_date = ?
+  `).run(checkOut, userId, workDate);
 
   return res.json({
     message: `Checked out at ${checkOut}.`,
     work_date: workDate,
-    check_out: checkOut,
-    status: nextStatus
+    check_out: checkOut
   });
 });
 
-// Employee: own monthly attendance + summary
-app.get('/api/employee/attendance/:userId', (req, res) => {
-  const userId = Number(req.params.userId);
-  const month = (req.query.month || new Date().toISOString().slice(0, 7)).trim();
-
-  const records = db
-    .prepare(`
-      SELECT id, work_date, status, check_in, check_out, note
-      FROM attendance
-      WHERE user_id = ? AND substr(work_date, 1, 7) = ?
-      ORDER BY work_date DESC
-    `)
-    .all(userId, month);
-
-  const summary = db
-    .prepare(`
-      SELECT
-        COALESCE(SUM(CASE WHEN status = 'present' THEN 1 ELSE 0 END), 0) AS present_days,
-        COALESCE(SUM(CASE WHEN status = 'absent' THEN 1 ELSE 0 END), 0) AS absent_days,
-        COALESCE(SUM(CASE WHEN status = 'half_day' THEN 1 ELSE 0 END), 0) AS half_days,
-        COALESCE(SUM(CASE WHEN status = 'late' THEN 1 ELSE 0 END), 0) AS late_days
-      FROM attendance
-      WHERE user_id = ? AND substr(work_date, 1, 7) = ?
-    `)
-    .get(userId, month);
-
-  return res.json({ month, summary, records });
-});
-
-// Employee: own payslips
 app.get('/api/employee/payslips/:userId', (req, res) => {
   const userId = Number(req.params.userId);
-  const month = (req.query.month || '').trim();
+  const month = String(req.query.month || '').trim();
 
-  const rows = month
-    ? db
-        .prepare(`
-          SELECT * FROM payroll_runs
-          WHERE user_id = ? AND month = ?
-          ORDER BY month DESC
-        `)
-        .all(userId, month)
-    : db
-        .prepare(`
-          SELECT * FROM payroll_runs
-          WHERE user_id = ?
-          ORDER BY month DESC
-        `)
-        .all(userId);
+  const sql = month
+    ? `
+      SELECT p.*, u.name, u.department, u.designation
+      FROM payroll_runs p
+      JOIN users u ON u.id = p.user_id
+      WHERE p.user_id = ? AND p.month = ?
+      ORDER BY p.month DESC
+    `
+    : `
+      SELECT p.*, u.name, u.department, u.designation
+      FROM payroll_runs p
+      JOIN users u ON u.id = p.user_id
+      WHERE p.user_id = ?
+      ORDER BY p.month DESC
+    `;
 
-  return res.json({ payslips: rows });
+  const payslips = month ? db.prepare(sql).all(userId, month) : db.prepare(sql).all(userId);
+  return res.json({ payslips });
 });
 
 app.listen(PORT, () => {
-  console.log(`Backend running on http://localhost:${PORT}`);
+  console.log(`HRM server running on http://localhost:${PORT}`);
 });
