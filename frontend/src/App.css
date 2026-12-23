@@ -1,0 +1,26 @@
+:root {
+  --bg: #f5fcf8;
+  --surface: #ffffff;
+  --ink: #0d1117;
+  --muted: #4b5563;
+  --primary: #10b981;
+  --primary-dark: #059669;
+  --accent-light: #e6fcf0;
+  --border: #e2eaf0;
+  --danger-bg: #fee2e2;
+  --danger-ink: #991b1b;
+  --success-bg: #d1fae5;
+  --success-ink: #065f46;
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+}
+
+body {
+  font-family: 'Inter', 'Segoe UI', Roboto, sans-serif;
+  background: var(--bg);
+  color: var(--ink);
+}
